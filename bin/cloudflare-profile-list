@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""List Cloudflare profiles and the account each one authenticates as.
+
+Reads credentials straight out of each profile rather than spawning
+`wrangler whoami` per profile, which costs a full node startup each time
+(~1.5s vs a few ms for all profiles) and a network round trip.
+
+  <profile>/env                          -> CLOUDFLARE_API_TOKEN / _ACCOUNT_ID
+  <profile>/.wrangler/config/default.toml -> oauth_token, expiration_time
+
+Nothing here is a live check: a token can be revoked upstream and still look
+fine below. `--verify` is the one that talks to the API.
+
+Usage:
+  cloudflare-profile-list                 table of all profiles
+  cloudflare-profile-list --account NAME  one line summary for NAME
+  cloudflare-profile-list --verify [NAME] ask the Cloudflare API who this is
+
+Environment:
+  CLOUDFLARE_PROFILE_ROOT    where profiles live (default ~/.cloudflare-profiles)
+  CLOUDFLARE_ACTIVE_PROFILE  which row to mark with '*'; the shell function sets
+                             this from the .cloudflare-profile resolved for $PWD
+"""
+
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+ROOT = os.environ.get(
+    "CLOUDFLARE_PROFILE_ROOT", os.path.join(HOME, ".cloudflare-profiles")
+)
+ACTIVE = os.environ.get("CLOUDFLARE_ACTIVE_PROFILE", "")
+RESERVED = {"bin"}
+API = "https://api.cloudflare.com/client/v4"
+
+# A value the shell would compute at source time — $(pass show ...), ${VAR},
+# `cmd`. Readable here only as "something dynamic", never as the secret itself.
+DYNAMIC = re.compile(r"\$\(|\$\{|`")
+ASSIGN = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+
+
+def tail(value, keep=4):
+    """Last few characters of a secret, enough to tell two of them apart."""
+    if not value:
+        return ""
+    return "…" + value[-keep:] if len(value) > keep else value
+
+
+def read_env(path):
+    """Parse a bash-sourced env file well enough to describe it.
+
+    Deliberately not a shell: a dynamic value is reported as dynamic rather
+    than evaluated, because evaluating it would mean running arbitrary code
+    from a credentials file just to draw a table.
+    """
+    out = {}
+    try:
+        with open(path) as fh:
+            lines = fh.readlines()
+    except OSError:
+        return out
+    for line in lines:
+        if line.lstrip().startswith("#"):
+            continue
+        m = ASSIGN.match(line.rstrip("\n"))
+        if not m:
+            continue
+        key, raw = m.group(1), m.group(2).strip()
+        if DYNAMIC.search(raw):
+            out[key] = ("dynamic", None)
+            continue
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1]
+        out[key] = ("static", raw)
+    return out
+
+
+def read_oauth(path):
+    """-> dict of the scalar keys in wrangler's default.toml, or {}."""
+    out = {}
+    try:
+        with open(path) as fh:
+            text = fh.read()
+    except OSError:
+        return out
+    for key in ("oauth_token", "refresh_token", "expiration_time"):
+        m = re.search(rf'^{key}\s*=\s*"([^"]*)"', text, re.M)
+        if m:
+            out[key] = m.group(1)
+    return out
+
+
+def oauth_expiry(stamp):
+    """-> (is_expired, 'YYYY-MM-DD HH:MM') for an ISO timestamp, or (None, '')."""
+    if not stamp:
+        return None, ""
+    try:
+        when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None, ""
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    local = when.astimezone()
+    return when < datetime.now(timezone.utc), local.strftime("%Y-%m-%d %H:%M")
+
+
+def profile_dir(name):
+    return os.path.join(ROOT, name)
+
+
+def inspect(name):
+    """-> dict describing how a profile authenticates, without calling out."""
+    base = profile_dir(name)
+    env = read_env(os.path.join(base, "env"))
+    oauth = read_oauth(os.path.join(base, ".wrangler", "config", "default.toml"))
+    expired, expires_at = oauth_expiry(oauth.get("expiration_time"))
+
+    kind, token = env.get("CLOUDFLARE_API_TOKEN", (None, None))
+    key_kind, _ = env.get("CLOUDFLARE_API_KEY", (None, None))
+    email_kind, email = env.get("CLOUDFLARE_EMAIL", (None, None))
+    acct_kind, account = env.get("CLOUDFLARE_ACCOUNT_ID", (None, None))
+
+    return {
+        "name": name,
+        "dir": base,
+        "exists": os.path.isdir(base),
+        "token_kind": kind,
+        "token": token,
+        "has_key": key_kind is not None,
+        "email": email if email_kind == "static" else None,
+        "account": account if acct_kind == "static" else None,
+        "account_dynamic": acct_kind == "dynamic",
+        "oauth": oauth.get("oauth_token"),
+        "oauth_expired": expired,
+        "oauth_expires_at": expires_at,
+        "cert": os.path.isfile(os.path.join(base, "cloudflared", "cert.pem")),
+    }
+
+
+def auth_label(p):
+    """How this profile authenticates, in one column's worth of text."""
+    parts = []
+    if p["token_kind"] == "static":
+        parts.append(f"token {tail(p['token'])}")
+    elif p["token_kind"] == "dynamic":
+        parts.append("token (dynamic)")
+    elif p["has_key"]:
+        parts.append("global key")
+    if p["oauth"]:
+        parts.append("oauth (expired)" if p["oauth_expired"] else "oauth")
+    if p["cert"]:
+        parts.append("tunnel cert")
+    return " + ".join(parts) if parts else "(no credentials)"
+
+
+def note_for(p):
+    if p["token_kind"] and p["oauth"]:
+        # Not a warning about the setup so much as about reading the row: the
+        # oauth login is real, it just never gets used while a token is present.
+        return "token wins; oauth unused"
+    if p["oauth"] and p["oauth_expired"]:
+        return f"expired {p['oauth_expires_at']} — cloudflare-profile login {p['name']}"
+    if not p["token_kind"] and not p["oauth"] and not p["has_key"]:
+        return f"cloudflare-profile token {p['name']}"
+    return ""
+
+
+def account_label(p):
+    if p["account"]:
+        return tail(p["account"], 8)
+    if p["account_dynamic"]:
+        return "(dynamic)"
+    return "-"
+
+
+def profile_names():
+    names = []
+    if os.path.isdir(ROOT):
+        for name in sorted(os.listdir(ROOT)):
+            if name in RESERVED or not os.path.isdir(profile_dir(name)):
+                continue
+            names.append(name)
+    return names
+
+
+def show_account(name):
+    p = inspect(name)
+    if not p["exists"]:
+        print("(no such profile)")
+        return
+    account = account_label(p)
+    suffix = f" account {account}" if account != "-" else ""
+    print(f"{auth_label(p)}{suffix}")
+
+
+def show_table():
+    names = profile_names()
+    if not names:
+        print(f"  no profiles yet in {ROOT}")
+        print("  create one with: cloudflare-profile new <name>")
+        return
+
+    rows = []
+    for name in names:
+        p = inspect(name)
+        rows.append((name, auth_label(p), account_label(p), note_for(p)))
+
+    w_name = max(len(r[0]) for r in rows)
+    w_auth = max(len(r[1]) for r in rows)
+    w_acct = max(len(r[2]) for r in rows)
+    for name, auth, acct, note in rows:
+        marker = "*" if name == ACTIVE else " "
+        line = f"  {marker} {name:<{w_name}}  {auth:<{w_auth}}  {acct:<{w_acct}}"
+        print(f"{line}  {note}".rstrip())
+
+    # An ambient token outranks every profile's OAuth login and reaches any
+    # command that skips the wrappers, so it undermines the whole arrangement.
+    if os.environ.get("CLOUDFLARE_API_TOKEN"):
+        print(
+            "\n  note: CLOUDFLARE_API_TOKEN is set in this shell "
+            f"({tail(os.environ['CLOUDFLARE_API_TOKEN'])})."
+        )
+        print("        Profiles override it, but anything bypassing them uses it.")
+        print("        Check ~/.bashrc — ./install.sh --migrate-token moves it here.")
+
+    # Two profiles on one account is usually an unfinished setup rather than
+    # a choice, the same way two Claude profiles on one login is.
+    seen = {}
+    for name in names:
+        p = inspect(name)
+        if p["account"]:
+            seen.setdefault(p["account"], []).append(name)
+    for acct, shared in seen.items():
+        if len(shared) > 1:
+            joined = (
+                " and ".join(shared)
+                if len(shared) == 2
+                else ", ".join(shared[:-1]) + " and " + shared[-1]
+            )
+            print(f"\n  note: {joined} target the same account ({tail(acct, 8)}).")
+
+
+def api_get(path, bearer):
+    req = urllib.request.Request(
+        f"{API}{path}",
+        headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.status, json.load(resp)
+
+
+def verify_one(name):
+    p = inspect(name)
+    if not p["exists"]:
+        print(f"  {name}: no such profile")
+        return 1
+
+    if p["token_kind"] == "dynamic":
+        print(f"  {name}: token is computed at source time — check it with:")
+        print(f"           cloudflare-profile run -- wrangler whoami")
+        return 0
+
+    bearer = p["token"] or p["oauth"]
+    if not bearer:
+        print(f"  {name}: no credentials to check")
+        return 1
+
+    try:
+        _, body = api_get("/accounts?per_page=20", bearer)
+        accounts = body.get("result") or []
+        if accounts:
+            for a in accounts:
+                mark = " <- CLOUDFLARE_ACCOUNT_ID" if a.get("id") == p["account"] else ""
+                print(f"  {name}: {a.get('name')}  {tail(a.get('id', ''), 8)}{mark}")
+            if p["account"] and not any(a.get("id") == p["account"] for a in accounts):
+                print(
+                    f"  {name}: WARNING CLOUDFLARE_ACCOUNT_ID {tail(p['account'], 8)} "
+                    "is not among the accounts this credential can see"
+                )
+            return 0
+        print(f"  {name}: authenticated, but no accounts visible to this credential")
+        return 0
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            # Common and not an error: a token scoped to one zone or worker
+            # cannot list accounts. Fall back to the endpoint every token can
+            # reach, which at least proves the token is live.
+            try:
+                _, body = api_get("/user/tokens/verify", bearer)
+                status = (body.get("result") or {}).get("status", "unknown")
+                print(f"  {name}: token {status} (too narrowly scoped to list accounts)")
+                return 0
+            except urllib.error.HTTPError as inner:
+                print(f"  {name}: rejected by the API (HTTP {inner.code})")
+                return 1
+        print(f"  {name}: rejected by the API (HTTP {exc.code})")
+        return 1
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"  {name}: could not reach the API ({exc})")
+        return 1
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != ""]
+
+    if args and args[0] == "--account":
+        if len(args) < 2:
+            print("usage: cloudflare-profile-list --account <name>", file=sys.stderr)
+            return 1
+        show_account(args[1])
+        return 0
+
+    if args and args[0] == "--verify":
+        names = [args[1]] if len(args) > 1 else profile_names()
+        if not names:
+            print(f"  no profiles in {ROOT}")
+            return 1
+        return max(verify_one(n) for n in names)
+
+    if args:
+        print(f"unknown option: {args[0]}", file=sys.stderr)
+        return 1
+
+    show_table()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)

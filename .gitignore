@@ -1,0 +1,14 @@
+# Never commit profile data. It lives in ~/.cloudflare-profiles by design, but
+# guard against a copy or symlink ever landing in the working tree.
+.cloudflare-profiles/
+env
+default.toml
+cert.pem
+*.pem
+*.log
+
+# Editor / OS noise
+.DS_Store
+*.swp
+__pycache__/
+*.pyc
