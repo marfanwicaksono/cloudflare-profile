@@ -8,7 +8,7 @@ inside it uses that account automatically.
 $ cd ~/some-work-project
 $ cloudflare-profile list
     personal  token …9f2c  …3b7a01e4
-  * work      oauth        -
+  * work      oauth        -          also holds a token, unused (auth=oauth)
     default   token …4c07  …7b2e9d10
 ```
 
@@ -81,6 +81,7 @@ live tokens, so it is never part of the repo:
   default/  env                     API token + account id, mode 600
   work/     env
             .wrangler/config/default.toml    OAuth login, if used
+            auth                             token | oauth, if it holds both
             cloudflared/cert.pem             tunnel origin cert, if used
 ```
 
@@ -97,6 +98,10 @@ needs:
 | API token | `env` with `CLOUDFLARE_API_TOKEN` | sourced into the command's environment |
 | OAuth (`wrangler login`) | `.wrangler/config/default.toml` | `XDG_CONFIG_HOME=<profile>` |
 | Tunnels | `cloudflared/cert.pem` | `TUNNEL_ORIGIN_CERT=<profile>/cloudflared/cert.pem` |
+
+A profile may hold a token *and* a login at once — see
+[Token or login, per profile](#token-or-login-per-profile) for which one it
+then presents.
 
 ### Why `XDG_CONFIG_HOME` for OAuth
 
@@ -117,8 +122,10 @@ every profile shares one OAuth login. Check with `ls -d ~/.wrangler`; if it is
 there, move it aside before relying on OAuth profiles.
 
 `XDG_CONFIG_HOME` is a blunt instrument — every XDG-aware tool reads it — so it
-is exported **only when the profile actually contains a `.wrangler` directory**,
-and only for the duration of one command. A token-only profile never sets it.
+is exported only where it changes the answer, and only for the duration of one
+command: when the login is the credential in use, when one is about to be
+written by `login`, and when a profile has nothing usable and must be kept away
+from the machine-wide config. **A profile running on a token never sets it.**
 
 ### The precedence trap
 
@@ -136,6 +143,57 @@ and you find out at `wrangler deploy`.
 
 `cloudflare-profile login` clears them too, which is what makes an OAuth login
 possible while a token profile exists.
+
+### Token or login, per profile
+
+Any profile can authenticate either way, `default` included, and a profile is
+free to hold both — a token for scripted deploys, a login for interactive work
+on the same account. Wrangler alone would always pick the token, so `auth`
+records which one the profile presents:
+
+```bash
+cloudflare-profile auth                 # what does this directory use?
+cloudflare-profile auth oauth           # switch this directory's profile
+cloudflare-profile auth default token   # switch a named one
+cloudflare-profile auth default auto    # back to "token if there is one"
+```
+
+| `auth` | What the profile presents |
+| --- | --- |
+| `auto` *(default, no file)* | the token if it has one, otherwise the login |
+| `token` | the API token in `env`; the login is kept but unused |
+| `oauth` | the `wrangler login`; the token is kept but withheld |
+
+It is one word in `<profile>/auth`, absent meaning `auto`. `token` and `login`
+set it for you when the choice becomes ambiguous — storing a token in a profile
+that has a login switches it to `token`, and logging in switches it to `oauth`
+— because each is a plain statement of which credential you meant.
+
+To try the other one without committing to it:
+
+```bash
+cloudflare-profile run --oauth -- wrangler whoami
+cloudflare-profile run --token -- wrangler whoami
+```
+
+`verify` checks **every** credential a profile holds, not just the live one, so
+you can tell whether the one you are about to switch to still works:
+
+```
+$ cloudflare-profile verify work
+  work token (held, unused): Example Org  …3b7a01e4
+  work oauth (in use):       Example Org  …3b7a01e4
+```
+
+A mode it cannot honour — `auth=oauth` on a profile with no login — is a
+refusal to guess, not a fallback. The command still runs, but with **no**
+credential at all and a warning on stderr, because the alternative is deploying
+as an account you did not pick.
+
+That care extends one step further. A profile with nothing usable also gets
+`XDG_CONFIG_HOME` pointed at an empty directory, so wrangler cannot quietly
+fall back to a machine-wide `~/.config/.wrangler` login that has nothing to do
+with this project.
 
 ### Terminal
 
@@ -167,6 +225,36 @@ cloudflare-profile run -- npx wrangler tail
 cloudflare-profile run -- terraform apply
 ```
 
+A `PATH` shim would not help: `npx` resolves the npm global package directly
+rather than searching `PATH`, so it walks straight past one. Verified by putting
+a fake `wrangler` first in `PATH` — `npx wrangler` ignored it.
+
+`doctor` runs each path and reports which account it actually reaches, so you
+can see the coverage rather than infer it:
+
+```
+$ cloudflare-profile doctor
+profile: default (no .cloudflare-profile here or above)
+using:   token
+
+  ✓  shell integration              wrangler is a function
+  ✓  ambient credentials            none in this shell
+  ✓  legacy ~/.wrangler             absent — OAuth isolation intact
+  ✓  credentials file               /home/you/.cloudflare-profiles/default/env is mode 600
+
+  invocation paths                              account
+  ✓  wrangler                       you@example.com
+  ·  npx wrangler                   not authenticated — prefix with 'cloudflare-profile run --'
+  ✓  cloudflare-profile run -- npx  you@example.com
+  ✓  run -- sh -c (npm-script path) you@example.com
+```
+
+`·` on the bare `npx` row is the healthy result: an unwrapped invocation should
+reach *nothing*, not some other account. If that row shows an account instead,
+it is marked `!` — something is authenticating outside the profile system, and
+`doctor` names it. `--offline` skips the four probes, which each cost a wrangler
+startup and a network call.
+
 ---
 
 ## Usage
@@ -178,9 +266,11 @@ cloudflare-profile run -- terraform apply
 | `cloudflare-profile new <name>` | Create a profile and its `env` template |
 | `cloudflare-profile token [name]` | Paste an API token into a profile (not echoed, not in history) |
 | `cloudflare-profile login [name]` | `wrangler login` isolated to that profile |
+| `cloudflare-profile auth [name] [mode]` | Show or set which credential a profile presents |
 | `cloudflare-profile use <name>` | Bind the current directory to a profile |
-| `cloudflare-profile run -- <cmd>` | Run any command under this directory's profile |
-| `cloudflare-profile verify [name]` | Ask the Cloudflare API who a profile actually is |
+| `cloudflare-profile run [--token\|--oauth] -- <cmd>` | Run any command under this directory's profile |
+| `cloudflare-profile verify [name\|--all]` | Ask the Cloudflare API who every credential really is |
+| `cloudflare-profile doctor` | Check every invocation path and report which account it reaches |
 | `cloudflare-profile env` | Print the exports, for `eval` into the current shell |
 | `wrangler` / `cloudflared` | Auto-selecting the profile for this directory |
 
@@ -191,13 +281,29 @@ cloudflare-profile new client-x
 cloudflare-profile token client-x        # paste a token from the dashboard
 # or
 cloudflare-profile login client-x        # browser OAuth, isolated to this profile
+# or both, and pick:
+cloudflare-profile auth client-x oauth
 
 cd ~/some-project
 cloudflare-profile use client-x
 ```
 
-Name and `[name]` are optional on `token`, `login` and `verify` — they default
-to whatever the current directory resolves to.
+On a headless machine, `login` passes flags straight through to wrangler:
+
+```bash
+cloudflare-profile login client-x --browser false        # print the URL
+cloudflare-profile login client-x --callback-host 0.0.0.0  # reachable callback
+```
+
+Name and `[name]` are optional on `token`, `login`, `auth` and `verify` — they
+default to whatever the current directory resolves to. `verify --all` sweeps
+every profile instead, at one API round trip per credential.
+
+`wrangler login` typed directly in a bound directory is routed to
+`cloudflare-profile login` for the same profile. Left alone it would write the
+new token wherever the current auth mode happens to point — which for a profile
+with no usable credential is an empty directory nothing reads, so the login
+would appear to succeed and then be ignored.
 
 ### Bind a project
 
@@ -250,6 +356,7 @@ cleared.
 | API token / OAuth login / account id | **per profile** |
 | Tunnel origin cert | **per profile** |
 | `wrangler.toml` and everything in the repo | per repo, as always |
+| Which credential a profile presents (`auth`) | **per profile** |
 | `wrangler` logs, metrics, dev registry | **shared**, unless the profile uses OAuth |
 
 That last row is a side effect worth knowing: `XDG_CONFIG_HOME` relocates
@@ -279,6 +386,15 @@ is not a substitute for `account_id` in `wrangler.toml`.
 `CLOUDFLARE_API_TOKEN=$(pass show …)` — but it also means the file runs as code.
 The wrapper warns if one is not mode 600. `cloudflare-profile list` reports such
 a value as `token (dynamic)` rather than evaluating it to draw a table.
+
+**A credential line that resolves to nothing is not a credential.** Only the
+running process knows what `$(pass show …)` returned, so the decision is made
+twice: from the text of the file to draw the table, and again from the real
+environment before the command runs. If a token turns out empty — a locked
+gpg-agent, a renamed entry, a hand-blanked line — the profile drops to *no
+credentials* with a warning on stderr, rather than letting wrangler fall through
+to a machine-wide `~/.config/.wrangler` login. Where a file sets the same
+variable twice, the last assignment wins, exactly as sourcing it would.
 
 **Scope your tokens.** A profile is an account boundary, not a permission
 boundary. A token with `Edit Cloudflare Workers` on one account is still that
@@ -328,11 +444,43 @@ it rather than bare `wrangler login`.
 ls -d ~/.wrangler     # if this exists, it overrides XDG_CONFIG_HOME entirely
 ```
 
+Every command that relies on isolation warns when that directory is present,
+and `doctor` reports it, because isolation that is silently inert is worse than
+none at all.
+
+**`profile X is set to oauth auth but holds no oauth credential`** — the `auth`
+file asks for a credential the profile does not have. The command runs
+unauthenticated rather than falling back to the other one, on purpose.
+
+```bash
+cloudflare-profile auth X          # what it is set to, and what it holds
+cloudflare-profile login X         # give it the missing login
+cloudflare-profile auth X auto     # or stop insisting
+```
+
+**`wrangler login` cannot open a browser** — expected on a headless box. Pass
+the flags through: `--browser false` prints the URL to open elsewhere, and
+`--callback-host 0.0.0.0` makes the temporary callback server reachable from
+the machine where you open it. Port 8976 by default.
+
 **A stray `.cloudflare-profile` above your project** — resolution walks up to
 `/`, so a leftover file in `~` captures everything beneath it.
 `cloudflare-profile` prints the exact file in use.
 
 ---
+
+## Tests
+
+```bash
+./tests/auth-matrix.sh
+```
+
+Every combination of what a profile holds against what its `auth` is set to,
+asserting that three things agree: the shell, the table, and the environment a
+launched process actually receives. The first two are separate implementations
+of the same rules — shell for speed at launch, python for the table — so they
+are the pair that drifts. Runs in a temp directory, touches neither
+`~/.cloudflare-profiles` nor `~/.bashrc`, and makes no network calls.
 
 ## License
 

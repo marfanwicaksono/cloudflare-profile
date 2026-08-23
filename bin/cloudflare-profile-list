@@ -5,8 +5,15 @@ Reads credentials straight out of each profile rather than spawning
 `wrangler whoami` per profile, which costs a full node startup each time
 (~1.5s vs a few ms for all profiles) and a network round trip.
 
-  <profile>/env                          -> CLOUDFLARE_API_TOKEN / _ACCOUNT_ID
+  <profile>/env                           -> CLOUDFLARE_API_TOKEN / _ACCOUNT_ID
   <profile>/.wrangler/config/default.toml -> oauth_token, expiration_time
+  <profile>/auth                          -> token | oauth | auto
+
+A profile may hold both kinds of credential. `auth` says which one it presents;
+absent, it is `auto`, which prefers the token because wrangler does. The three
+questions below — does it have a token, does it have a login, which one wins —
+are answered the same way in shell/cloudflare-profile.sh, and the two must not
+drift: tests/auth-matrix.sh asserts they agree.
 
 Nothing here is a live check: a token can be revoked upstream and still look
 fine below. `--verify` is the one that talks to the API.
@@ -37,6 +44,7 @@ ROOT = os.environ.get(
 ACTIVE = os.environ.get("CLOUDFLARE_ACTIVE_PROFILE", "")
 RESERVED = {"bin"}
 API = "https://api.cloudflare.com/client/v4"
+MODES = ("token", "oauth", "auto")
 
 # A value the shell would compute at source time — $(pass show ...), ${VAR},
 # `cmd`. Readable here only as "something dynamic", never as the secret itself.
@@ -49,6 +57,33 @@ def tail(value, keep=4):
     if not value:
         return ""
     return "…" + value[-keep:] if len(value) > keep else value
+
+
+def strip_comment(raw):
+    """Drop a trailing shell comment the way bash does when sourcing.
+
+    `TOKEN=abc # work` assigns `abc`; `TOKEN="abc # work"` assigns the lot.
+    Keeping the comment made every python-side consumer of the value wrong —
+    `verify` would send `abc # work` to the API and report a live token as
+    rejected — while both implementations still agreed the profile "has a
+    token", so the matrix test stayed green.
+    """
+    out, quote, i = [], None, 0
+    while i < len(raw):
+        c = raw[i]
+        if quote:
+            out.append(c)
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+            out.append(c)
+        elif c == "#" and (i == 0 or raw[i - 1].isspace()):
+            break  # a '#' starting a word begins a comment
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out).strip()
 
 
 def read_env(path):
@@ -70,13 +105,16 @@ def read_env(path):
         m = ASSIGN.match(line.rstrip("\n"))
         if not m:
             continue
-        key, raw = m.group(1), m.group(2).strip()
-        if DYNAMIC.search(raw):
-            out[key] = ("dynamic", None)
-            continue
-        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
-            raw = raw[1:-1]
-        out[key] = ("static", raw)
+        key, raw = m.group(1), strip_comment(m.group(2))
+        kind = "dynamic" if DYNAMIC.search(raw) else "static"
+        value = raw
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        # `set` mirrors the shell's test, which only asks whether anything
+        # follows the '=' — CLOUDFLARE_API_TOKEN="" counts as set there, so it
+        # counts here too. Disagreeing would put the table out of step with
+        # what actually runs.
+        out[key] = {"kind": kind, "value": value, "set": bool(raw)}
     return out
 
 
@@ -89,10 +127,20 @@ def read_oauth(path):
     except OSError:
         return out
     for key in ("oauth_token", "refresh_token", "expiration_time"):
-        m = re.search(rf'^{key}\s*=\s*"([^"]*)"', text, re.M)
+        m = re.search(rf'^\s*{key}\s*=\s*"([^"]*)"', text, re.M)
         if m:
             out[key] = m.group(1)
     return out
+
+
+def read_mode(path):
+    """-> the recorded auth mode, defaulting to auto like the shell does."""
+    try:
+        with open(path) as fh:
+            mode = fh.read().strip()
+    except OSError:
+        return "auto"
+    return mode if mode in MODES else "auto"
 
 
 def oauth_expiry(stamp):
@@ -119,22 +167,41 @@ def inspect(name):
     env = read_env(os.path.join(base, "env"))
     oauth = read_oauth(os.path.join(base, ".wrangler", "config", "default.toml"))
     expired, expires_at = oauth_expiry(oauth.get("expiration_time"))
+    mode = read_mode(os.path.join(base, "auth"))
 
-    kind, token = env.get("CLOUDFLARE_API_TOKEN", (None, None))
-    key_kind, _ = env.get("CLOUDFLARE_API_KEY", (None, None))
-    email_kind, email = env.get("CLOUDFLARE_EMAIL", (None, None))
-    acct_kind, account = env.get("CLOUDFLARE_ACCOUNT_ID", (None, None))
+    token = env.get("CLOUDFLARE_API_TOKEN", {})
+    key = env.get("CLOUDFLARE_API_KEY", {})
+    email = env.get("CLOUDFLARE_EMAIL", {})
+    account = env.get("CLOUDFLARE_ACCOUNT_ID", {})
+
+    has_token = bool(token.get("set")) or bool(key.get("set"))
+    has_oauth = bool(oauth.get("oauth_token"))
+
+    if mode == "token":
+        effective = "token" if has_token else "none"
+    elif mode == "oauth":
+        effective = "oauth" if has_oauth else "none"
+    elif has_token:
+        effective = "token"
+    elif has_oauth:
+        effective = "oauth"
+    else:
+        effective = "none"
 
     return {
         "name": name,
         "dir": base,
         "exists": os.path.isdir(base),
-        "token_kind": kind,
-        "token": token,
-        "has_key": key_kind is not None,
-        "email": email if email_kind == "static" else None,
-        "account": account if acct_kind == "static" else None,
-        "account_dynamic": acct_kind == "dynamic",
+        "mode": mode,
+        "effective": effective,
+        "has_token": has_token,
+        "has_oauth": has_oauth,
+        "token_kind": token.get("kind") if token.get("set") else None,
+        "token": token.get("value"),
+        "has_key": bool(key.get("set")),
+        "email": email.get("value") if email.get("kind") == "static" else None,
+        "account": account.get("value") if account.get("kind") == "static" else None,
+        "account_dynamic": account.get("kind") == "dynamic",
         "oauth": oauth.get("oauth_token"),
         "oauth_expired": expired,
         "oauth_expires_at": expires_at,
@@ -142,32 +209,43 @@ def inspect(name):
     }
 
 
-def auth_label(p):
-    """How this profile authenticates, in one column's worth of text."""
-    parts = []
-    if p["token_kind"] == "static":
-        parts.append(f"token {tail(p['token'])}")
-    elif p["token_kind"] == "dynamic":
-        parts.append("token (dynamic)")
-    elif p["has_key"]:
-        parts.append("global key")
-    if p["oauth"]:
-        parts.append("oauth (expired)" if p["oauth_expired"] else "oauth")
-    if p["cert"]:
-        parts.append("tunnel cert")
-    return " + ".join(parts) if parts else "(no credentials)"
+def using_label(p):
+    """The credential actually in use, in one column's worth of text."""
+    if p["effective"] == "token":
+        if p["token_kind"] == "dynamic":
+            return "token (dynamic)"
+        if p["token_kind"] == "static":
+            return f"token {tail(p['token'])}"
+        return "global key"
+    if p["effective"] == "oauth":
+        return "oauth (expired)" if p["oauth_expired"] else "oauth"
+    return "(none)"
 
 
 def note_for(p):
-    if p["token_kind"] and p["oauth"]:
-        # Not a warning about the setup so much as about reading the row: the
-        # oauth login is real, it just never gets used while a token is present.
-        return "token wins; oauth unused"
-    if p["oauth"] and p["oauth_expired"]:
-        return f"expired {p['oauth_expires_at']} — cloudflare-profile login {p['name']}"
-    if not p["token_kind"] and not p["oauth"] and not p["has_key"]:
-        return f"cloudflare-profile token {p['name']}"
-    return ""
+    bits = []
+
+    if p["effective"] == "none":
+        if p["mode"] != "auto":
+            bits.append(f"auth={p['mode']} but holds no {p['mode']} credential")
+        else:
+            bits.append(f"cloudflare-profile token {p['name']}")
+    elif p["has_token"] and p["has_oauth"]:
+        # Holding both is fine and common; the only question a reader has is
+        # which one is live, so answer it and name the other.
+        other = "oauth login" if p["effective"] == "token" else "token"
+        if p["mode"] == "auto":
+            bits.append(f"also holds an {other}, unused (auth=auto prefers the token)")
+        else:
+            bits.append(f"also holds an {other}, unused (auth={p['mode']})")
+
+    if p["effective"] == "oauth" and p["oauth_expired"]:
+        bits.append(f"expired {p['oauth_expires_at']} — cloudflare-profile login {p['name']}")
+
+    if p["cert"]:
+        bits.append("tunnel cert")
+
+    return "; ".join(bits)
 
 
 def account_label(p):
@@ -195,7 +273,7 @@ def show_account(name):
         return
     account = account_label(p)
     suffix = f" account {account}" if account != "-" else ""
-    print(f"{auth_label(p)}{suffix}")
+    print(f"{using_label(p)}{suffix}")
 
 
 def show_table():
@@ -205,17 +283,18 @@ def show_table():
         print("  create one with: cloudflare-profile new <name>")
         return
 
-    rows = []
-    for name in names:
-        p = inspect(name)
-        rows.append((name, auth_label(p), account_label(p), note_for(p)))
+    seen_profiles = [inspect(name) for name in names]
+    rows = [
+        (p["name"], using_label(p), account_label(p), note_for(p))
+        for p in seen_profiles
+    ]
 
     w_name = max(len(r[0]) for r in rows)
-    w_auth = max(len(r[1]) for r in rows)
+    w_use = max(len(r[1]) for r in rows)
     w_acct = max(len(r[2]) for r in rows)
-    for name, auth, acct, note in rows:
+    for name, use, acct, note in rows:
         marker = "*" if name == ACTIVE else " "
-        line = f"  {marker} {name:<{w_name}}  {auth:<{w_auth}}  {acct:<{w_acct}}"
+        line = f"  {marker} {name:<{w_name}}  {use:<{w_use}}  {acct:<{w_acct}}"
         print(f"{line}  {note}".rstrip())
 
     # An ambient token outranks every profile's OAuth login and reaches any
@@ -231,10 +310,9 @@ def show_table():
     # Two profiles on one account is usually an unfinished setup rather than
     # a choice, the same way two Claude profiles on one login is.
     seen = {}
-    for name in names:
-        p = inspect(name)
+    for p in seen_profiles:
         if p["account"]:
-            seen.setdefault(p["account"], []).append(name)
+            seen.setdefault(p["account"], []).append(p["name"])
     for acct, shared in seen.items():
         if len(shared) > 1:
             joined = (
@@ -254,55 +332,83 @@ def api_get(path, bearer):
         return resp.status, json.load(resp)
 
 
-def verify_one(name):
-    p = inspect(name)
-    if not p["exists"]:
-        print(f"  {name}: no such profile")
-        return 1
-
-    if p["token_kind"] == "dynamic":
-        print(f"  {name}: token is computed at source time — check it with:")
-        print(f"           cloudflare-profile run -- wrangler whoami")
-        return 0
-
-    bearer = p["token"] or p["oauth"]
-    if not bearer:
-        print(f"  {name}: no credentials to check")
-        return 1
-
+def verify_credential(label, bearer, expect_account):
+    """Ask the API who one credential is. -> 0 on success, 1 on failure."""
     try:
         _, body = api_get("/accounts?per_page=20", bearer)
         accounts = body.get("result") or []
         if accounts:
             for a in accounts:
-                mark = " <- CLOUDFLARE_ACCOUNT_ID" if a.get("id") == p["account"] else ""
-                print(f"  {name}: {a.get('name')}  {tail(a.get('id', ''), 8)}{mark}")
-            if p["account"] and not any(a.get("id") == p["account"] for a in accounts):
+                mark = " <- CLOUDFLARE_ACCOUNT_ID" if a.get("id") == expect_account else ""
+                print(f"  {label}: {a.get('name')}  {tail(a.get('id', ''), 8)}{mark}")
+            if expect_account and not any(a.get("id") == expect_account for a in accounts):
                 print(
-                    f"  {name}: WARNING CLOUDFLARE_ACCOUNT_ID {tail(p['account'], 8)} "
+                    f"  {label}: WARNING CLOUDFLARE_ACCOUNT_ID {tail(expect_account, 8)} "
                     "is not among the accounts this credential can see"
                 )
             return 0
-        print(f"  {name}: authenticated, but no accounts visible to this credential")
+        print(f"  {label}: authenticated, but no accounts visible to this credential")
         return 0
     except urllib.error.HTTPError as exc:
         if exc.code == 403:
             # Common and not an error: a token scoped to one zone or worker
             # cannot list accounts. Fall back to the endpoint every token can
-            # reach, which at least proves the token is live.
+            # reach, which at least proves the credential is live.
             try:
                 _, body = api_get("/user/tokens/verify", bearer)
                 status = (body.get("result") or {}).get("status", "unknown")
-                print(f"  {name}: token {status} (too narrowly scoped to list accounts)")
+                print(f"  {label}: {status} (too narrowly scoped to list accounts)")
                 return 0
             except urllib.error.HTTPError as inner:
-                print(f"  {name}: rejected by the API (HTTP {inner.code})")
+                print(f"  {label}: rejected by the API (HTTP {inner.code})")
                 return 1
-        print(f"  {name}: rejected by the API (HTTP {exc.code})")
+        print(f"  {label}: rejected by the API (HTTP {exc.code})")
         return 1
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        print(f"  {name}: could not reach the API ({exc})")
+        print(f"  {label}: could not reach the API ({exc})")
         return 1
+
+
+def verify_one(name):
+    """Check every credential a profile holds, not just the live one.
+
+    A profile that keeps both is the reason `auth` exists, and "is the one I am
+    not currently using still good?" is exactly what you want to know before
+    switching to it.
+    """
+    p = inspect(name)
+    if not p["exists"]:
+        print(f"  {name}: no such profile")
+        return 1
+
+    worst = 0
+    checked = False
+
+    if p["has_token"]:
+        if p["token_kind"] == "dynamic":
+            print(f"  {name} token: computed at source time — check it with:")
+            print(f"           cloudflare-profile run --token -- wrangler whoami")
+            checked = True
+        elif p["token"]:
+            suffix = "in use" if p["effective"] == "token" else "held, unused"
+            worst = max(worst, verify_credential(f"{name} token ({suffix})", p["token"], p["account"]))
+            checked = True
+        elif p["has_key"]:
+            print(f"  {name}: global API key auth is not checked here — use:")
+            print(f"           cloudflare-profile run -- wrangler whoami")
+            checked = True
+
+    if p["has_oauth"]:
+        suffix = "in use" if p["effective"] == "oauth" else "held, unused"
+        if p["oauth_expired"]:
+            suffix += ", expired"
+        worst = max(worst, verify_credential(f"{name} oauth ({suffix})", p["oauth"], p["account"]))
+        checked = True
+
+    if not checked:
+        print(f"  {name}: no credentials to check")
+        return 1
+    return worst
 
 
 def main():
